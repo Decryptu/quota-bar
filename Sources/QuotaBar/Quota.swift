@@ -64,7 +64,42 @@ struct Window: Decodable, Sendable {
 
     var remaining: Int { Int((100 - min(max(usedPercent, 0), 100)).rounded()) }
 
-    var reset: Date? { parseISODate(resetsAt) }
+    var reset: Date? { parseISODate(resetsAt) ?? parseResetDescription(resetDescription) }
+}
+
+/// Parses CLI-scraped text like "Resets Dec 17 at 5am (Europe/Paris) · day 2 of 7"
+/// or "Resets 11:20pm (Europe/Paris) · 3h of 5h" into the next matching date.
+func parseResetDescription(_ text: String?, now: Date = Date()) -> Date? {
+    guard let text else { return nil }
+    let pattern = #"Resets\s+(?:([A-Z][a-z]{2})\s+(\d{1,2})\s+at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?"#
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+          let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
+    else { return nil }
+    func group(_ i: Int) -> String? {
+        Range(match.range(at: i), in: text).map { String(text[$0]) }
+    }
+    guard let hourText = group(3), var hour = Int(hourText), (1...12).contains(hour),
+          let meridiem = group(5)?.lowercased()
+    else { return nil }
+    hour = hour % 12 + (meridiem == "pm" ? 12 : 0)
+    let minute = group(4).flatMap(Int.init) ?? 0
+
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = group(6).flatMap(TimeZone.init(identifier:)) ?? .current
+
+    var components = DateComponents(hour: hour, minute: minute, second: 0)
+    if let monthText = group(1), let dayText = group(2), let day = Int(dayText) {
+        let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        guard let month = months.firstIndex(of: monthText.lowercased()) else { return nil }
+        components.month = month + 1
+        components.day = day
+    }
+    // Next occurrence at or after now (allow a minute of slack for a reset that is due).
+    return calendar.nextDate(
+        after: now.addingTimeInterval(-60),
+        matching: components,
+        matchingPolicy: .nextTime
+    )
 }
 
 enum QuotaPeriod: String, CaseIterable {
