@@ -23,9 +23,11 @@ When Claude or Codex gives you a free limit reset, Quota Bar shows how many you 
 
 ## Quota Warm-up
 
-Off by default. When a supported five-hour window is idle, Quota Bar can send a short prompt through the signed-in provider CLI to start the clock. The prompt counts toward your quota.
+Turn on **Quota Warm-up** in the Quota Bar menu to start supported five-hour windows while they’re idle. Quota Bar sends a short prompt through your signed-in provider CLI, which counts toward your quota. The feature is off by default.
 
-If you use up the quota two hours after starting work, a five-hour window leaves three hours to wait. If the window started two hours before work, there's only one hour left. While that same window is active, the wait after reaching the limit is `5h - time since the window started`.
+If you start work at noon and hit the limit at 2 pm, your quota resets at 5 pm. With a 10 am warm-up, it resets at 3 pm, cutting the wait from **three hours to one**.
+
+![Claude Meter chart comparing a three-hour wait without warm-up to a one-hour wait with a two-hour head start.](https://github.com/user-attachments/assets/cd911223-42c7-44a6-801c-5c935d8c8391)
 
 ## Build
 
