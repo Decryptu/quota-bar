@@ -1,8 +1,16 @@
 import Foundation
+import os
 
-/// Reads Claude's banked limit resets ("Full reset") from the same usage endpoint Claude Code uses.
-/// This is a read-only GET: Quota Bar never redeems a reset itself.
+/// Reads Claude's banked limit resets ("Full reset") from the same usage endpoint Claude Code uses,
+/// and redeems one when the user confirms it. Both use Claude Code's own sign-in.
 enum ClaudeResets {
+    enum Reading: Sendable {
+        case none
+        case available(ResetCredits)
+        /// The sign-in has expired or the request failed: resets may still exist.
+        case unavailable
+    }
+
     private struct Credentials: Decodable {
         struct OAuth: Decodable {
             let accessToken: String
@@ -29,12 +37,12 @@ enum ClaudeResets {
         let cedar_ember: Status?
     }
 
-    static func fetch() async -> ResetCredits? {
+    static func fetch() async -> Reading {
         let (token, version) = await Task.detached(priority: .utility) {
             (accessToken(), cliVersion())
         }.value
         guard let token, let version,
-              let url = URL(string: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1") else { return nil }
+              let url = URL(string: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1") else { return .unavailable }
 
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.httpMethod = "GET"
@@ -46,12 +54,12 @@ enum ClaudeResets {
 
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let status = try? JSONDecoder().decode(Usage.self, from: data).cedar_ember,
-              status.eligible == true else { return nil }
+              let usage = try? JSONDecoder().decode(Usage.self, from: data) else { return .unavailable }
+        guard let status = usage.cedar_ember, status.eligible == true else { return .none }
 
         let grants = (status.grants ?? []).filter { $0.resets_left > 0 && $0.paused != true }
         let count = grants.reduce(0) { $0 + $1.resets_left }
-        guard count > 0 else { return nil }
+        guard count > 0 else { return .none }
         let expiries = grants.compactMap { grant in
             parseISODate(grant.ends_at).map { (date: $0, grant: grant) }
         }
@@ -59,17 +67,17 @@ enum ClaudeResets {
         // Claude only accepts its next grant, so offer exactly that one.
         let next = grants.first { $0.id == status.next_grant_id }
         let first = next ?? soonest?.grant ?? grants.first
-        return ResetCredits(
+        return .available(ResetCredits(
             available: count,
             expiresAt: soonest?.date,
             title: first?.type == "full" ? "Full reset (Weekly + 5 hr)" : first?.label,
             redeemID: next?.id,
             usableNow: next?.usable_now ?? false
-        )
+        ))
     }
 
     /// Redeems one grant. Called only after the user confirms; sends a single POST and never retries.
-    static func redeem(grantID: String) async -> ResetOutcome {
+    static func redeem(grantID: String, requestID: String) async -> ResetOutcome {
         let (token, version, organization) = await Task.detached(priority: .userInitiated) {
             (accessToken(), cliVersion(), organizationID())
         }.value
@@ -87,30 +95,34 @@ enum ClaudeResets {
         request.httpBody = try? JSONSerialization.data(withJSONObject: [
             "program": "cedar_ember",
             "grant_id": grantID,
-            "request_id": UUID().uuidString.lowercased()
+            "request_id": requestID
         ])
 
         struct Response: Decodable {
             let result: String?
             let reason: String?
         }
-        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
-            return .declined("Couldn’t reach Claude. Refresh to check whether the reset was used.")
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            return .failed(error, service: "Claude")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 || status == 403 {
             return .declined("Claude Code’s sign-in has expired. Open Claude Code, then try again.")
         }
-        guard status == 200, let body = try? JSONDecoder().decode(Response.self, from: data) else {
-            return .declined("Claude didn’t accept the request (\(status)). Refresh to check your resets.")
+        guard status == 200, let body = try? JSONDecoder().decode(Response.self, from: data),
+              let result = body.result else {
+            return .unexpected(status: status, service: "Claude")
         }
-        switch body.result {
+        switch result {
         case "reset": return .reset
         case "not_limited": return .declined("Your Claude usage doesn’t need a reset right now. Nothing was used.")
         case "already_used": return .declined("That reset was already used.")
         case "cooldown": return .declined("Claude resets are cooling down. Try again later.")
         default:
-            return .declined("Claude didn’t use the reset (\(body.reason ?? body.result ?? "unknown")).")
+            return .declined("Claude didn’t use the reset (\(body.reason ?? result)).")
         }
     }
 
@@ -138,16 +150,37 @@ enum ClaudeResets {
         return oauth.accessToken
     }
 
+    /// Identifies one installed binary, so its version is only asked for again after an update.
+    private struct Install: Hashable {
+        let path: String
+        let modified: Date?
+        let size: Int?
+        let inode: Int?
+
+        init(_ executable: String) {
+            path = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            modified = attributes?[.modificationDate] as? Date
+            size = attributes?[.size] as? Int
+            inode = attributes?[.systemFileNumber] as? Int
+        }
+    }
+
+    private static let knownVersions = OSAllocatedUnfairLock(initialState: [Install: String]())
+
     private static func cliVersion() -> String? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = ["\(home)/.local/bin/claude", "\(home)/.bun/bin/claude",
                           "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
         // Several installs can coexist; the server rejects old CLI versions, so report the newest.
         let versions = candidates.filter(FileManager.default.isExecutableFile).compactMap { executable -> String? in
+            let install = Install(executable)
+            if let known = knownVersions.withLock({ $0[install] }) { return known }
             guard let output = run(executable, ["--version"]),
                   let version = String(decoding: output, as: UTF8.self)
                       .split(whereSeparator: \.isWhitespace).first.map(String.init),
                   version.first?.isNumber == true else { return nil }
+            knownVersions.withLock { $0[install] = version }
             return version
         }
         return versions.max { $0.compare($1, options: .numeric) == .orderedAscending }

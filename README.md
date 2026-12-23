@@ -15,11 +15,13 @@ brew install --cask codexbar
 brew install --cask antigravity-cli
 ```
 
-Quota Bar reads usage from your existing sign-ins through the CodexBar CLI. Its menu bar app can stay closed. If Antigravity usage is missing, run `agy` in Terminal to sign in. Enable **Open at Login** in Quota Bar to start it automatically.
+Quota Bar reads usage from your existing sign-ins through the CodexBar CLI. Claude limit resets are the exception: see [Limit Resets](#limit-resets). CodexBar's menu bar app can stay closed. If Antigravity usage is missing, run `agy` in Terminal to sign in. Enable **Open at Login** in Quota Bar to start it automatically.
 
 ## Limit Resets
 
 When Claude or Codex gives you a free limit reset, Quota Bar shows how many you have and when the next one expires. Click **Use…** to spend one: a confirmation dialog shows your current usage first, and Cancel is the default button. Quota Bar sends one request per confirmation, through your existing Claude Code or Codex CLI sign-in, and never uses a reset on its own. Antigravity doesn't offer resets.
+
+CodexBar doesn't report Claude resets, so Quota Bar checks for them itself. On every refresh (every five minutes), it reads Claude Code's OAuth token from your Keychain and sends it to `api.anthropic.com`, identifying itself as Claude Code because resets are only reported to it. The token isn't stored, refreshed, or sent anywhere else. Turn off **Claude Limit Resets** in the menu to stop this check.
 
 ## Quota Warm-up
 
@@ -31,4 +33,4 @@ If you start work at noon and hit the limit at 2 pm, your quota resets at 5 pm. 
 
 ## Build
 
-Run `./build.sh` to build `dist/Quota Bar.app`.
+Building requires Xcode: the Command Line Tools alone don't include the SwiftUI macros. Run `./build.sh` to build `dist/Quota Bar.app`, and `swift test` to run the tests.

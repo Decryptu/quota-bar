@@ -16,7 +16,7 @@ enum CodexResets {
     }
 
     /// Called only after the user confirms; sends a single POST and never retries.
-    static func redeem(creditID: String) async -> ResetOutcome {
+    static func redeem(creditID: String, requestID: String) async -> ResetOutcome {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let codexHome = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
             ?? home.appendingPathComponent(".codex")
@@ -35,19 +35,22 @@ enum CodexResets {
         request.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "redeem_request_id": UUID().uuidString.lowercased(),
+            "redeem_request_id": requestID,
             "credit_id": creditID
         ])
 
-        guard let (body, response) = try? await URLSession.shared.data(for: request) else {
-            return .declined("Couldn’t reach ChatGPT. Refresh to check whether the reset was used.")
+        let body: Data, response: URLResponse
+        do {
+            (body, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            return .failed(error, service: "ChatGPT")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 || status == 403 {
             return .declined("Codex’s sign-in has expired. Open Codex, then try again.")
         }
         guard status == 200, let code = (try? JSONDecoder().decode(Response.self, from: body))?.code else {
-            return .declined("ChatGPT didn’t accept the request (\(status)). Refresh to check your resets.")
+            return .unexpected(status: status, service: "ChatGPT")
         }
         switch code {
         case "reset": return .reset

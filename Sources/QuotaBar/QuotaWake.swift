@@ -1,12 +1,18 @@
 import Foundation
 
 enum QuotaWake {
-    static func send(_ provider: Provider) async -> String? {
+    enum Outcome: Sendable {
+        /// The CLI accepted the prompt. Only a new reading tells whether the window started.
+        case sent
+        case failed(String)
+    }
+
+    static func send(_ provider: Provider) async -> Outcome {
         await Task.detached(priority: .utility) {
             do {
                 return try sendPrompt(provider)
             } catch {
-                return "Couldn’t start the five-hour window."
+                return .failed("Couldn’t start the five-hour window.")
             }
         }.value
     }
@@ -16,7 +22,7 @@ enum QuotaWake {
         let authMethod: String
     }
 
-    private static func sendPrompt(_ provider: Provider) throws -> String? {
+    private static func sendPrompt(_ provider: Provider) throws -> Outcome {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -29,7 +35,7 @@ enum QuotaWake {
                         "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         let command = provider == .antigravity ? "agy" : provider.rawValue
         guard let executable = binPaths.map({ "\($0)/\(command)" }).first(where: files.isExecutableFile)
-        else { return "Install the \(command) CLI to enable warm-up." }
+        else { return .failed("Install the \(command) CLI to enable warm-up.") }
 
         var environment = [
             "HOME": home.path,
@@ -48,7 +54,7 @@ enum QuotaWake {
             let auth = try run(executable, ["auth", "status", "--json"], directory, environment)
             guard auth.success, let status = try? JSONDecoder().decode(ClaudeAuth.self, from: auth.output),
                   status.loggedIn, status.authMethod == "claude.ai" else {
-                return "Run claude auth login to enable warm-up."
+                return .failed("Run claude auth login to enable warm-up.")
             }
             arguments = ["-p", "--model", "haiku", "--max-turns", "1", "--no-session-persistence",
                          "--tools", "", "--strict-mcp-config", "--setting-sources", "",
@@ -56,7 +62,7 @@ enum QuotaWake {
         case .codex:
             let auth = try run(executable, ["login", "status"], directory, environment)
             guard auth.success, String(decoding: auth.output, as: UTF8.self).contains("Logged in using ChatGPT")
-            else { return "Sign into the Codex CLI with ChatGPT to enable warm-up." }
+            else { return .failed("Sign into the Codex CLI with ChatGPT to enable warm-up.") }
             arguments = ["-a", "never", "exec", "--ignore-user-config", "--ephemeral",
                          "--sandbox", "read-only", "--skip-git-repo-check", "--model", "gpt-6-luna",
                          "-c", "model_reasoning_effort=\"low\"", prompt]
@@ -68,15 +74,13 @@ enum QuotaWake {
             let model = "gemini-3.8-flash-low"
             guard models.success, String(decoding: models.output, as: UTF8.self)
                 .split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix(model + "\t") })
-            else { return "Gemini Flash unavailable for warm-up. Check agy sign-in." }
+            else { return .failed("Gemini Flash unavailable for warm-up. Check agy sign-in.") }
             let settings = #"{"useG1Credits":false,"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","command(*)","mcp(*)"]}}"#
             arguments = ["--sandbox", "--disable-slash-commands", "--settings", settings,
                          "--model", model, "--print-timeout", "30s", "-p", prompt]
         }
         let result = try run(executable, arguments, directory, environment)
-        return result.success && String(decoding: result.output, as: UTF8.self)
-            .split(whereSeparator: \.isNewline).contains(where: { $0.trimmingCharacters(in: .whitespaces) == "2" })
-            ? nil : "Warm-up couldn’t be confirmed."
+        return result.success ? .sent : .failed("Warm-up couldn’t be confirmed.")
     }
 
     private static func run(_ executable: String, _ arguments: [String], _ directory: URL,

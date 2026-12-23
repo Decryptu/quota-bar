@@ -187,8 +187,15 @@ final class QuotaModel: ObservableObject {
     @Published private(set) var loginItemError: String?
     @Published private(set) var autoWake = UserDefaults.standard.bool(forKey: "autoWake")
     @Published private(set) var wakeMessages: [Provider: String] = [:]
+    @Published private(set) var claudeResets = UserDefaults.standard.object(forKey: "claudeResets") as? Bool ?? true
     private var timer: Timer?
     private var refreshOnNextOpen = false
+    private var refreshAgain = false
+    private var latestRead: [Provider: ContinuousClock.Instant] = [:]
+    private var waking: Set<Provider> = []
+    /// Request IDs of redemptions that ended without a clear answer, by grant or credit.
+    /// Trying again sends the same ID, so the provider can recognize it as the same request.
+    private var unconfirmedRequests: [String: String] = [:]
 
     func refreshIfNeededOnOpen() {
         guard refreshOnNextOpen else { return }
@@ -242,7 +249,7 @@ final class QuotaModel: ObservableObject {
     /// so Return or Escape never uses a reset by accident.
     func confirmAndRedeem(_ provider: Provider) {
         guard !redeeming.contains(provider), let report = reports[provider],
-              let resets = report.resets, let id = resets.redeemID, resets.usableNow else { return }
+              let resets = report.resets, let id = resets.redeemID, resets.usableNow, !resets.stale else { return }
 
         let usage = [("5-hour", report.sessionLane), ("Weekly", report.lanes.first)]
             .compactMap { label, lane in lane.map { "\(label): \(100 - $0.window.remaining)% used" } }
@@ -253,7 +260,8 @@ final class QuotaModel: ObservableObject {
         alert.informativeText = """
         This uses 1 \(resets.title ?? "reset") and can’t be undone. \
         You have \(resets.available) available.
-        \(usage.isEmpty ? "" : "\nCurrent usage: \(usage)")
+        \(usage.isEmpty ? "" : "\nCurrent usage: \(usage)")\
+        \(unconfirmedRequests[id] == nil ? "" : "\n\nYour last attempt couldn’t be confirmed and may already have used it.")
         """
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Use Reset")
@@ -262,33 +270,63 @@ final class QuotaModel: ObservableObject {
         guard alert.runModal() == .alertSecondButtonReturn else { return }
 
         redeeming.insert(provider)
+        let requestID = unconfirmedRequests[id] ?? UUID().uuidString.lowercased()
+        unconfirmedRequests[id] = requestID
         Task {
             let outcome = switch provider {
-            case .claude: await ClaudeResets.redeem(grantID: id)
-            case .codex: await CodexResets.redeem(creditID: id)
+            case .claude: await ClaudeResets.redeem(grantID: id, requestID: requestID)
+            case .codex: await CodexResets.redeem(creditID: id, requestID: requestID)
             case .antigravity: ResetOutcome.declined("Antigravity has no resets.")
             }
             redeeming.remove(provider)
-            let result = NSAlert()
+            let title: String, detail: String
             switch outcome {
             case .reset:
-                result.messageText = "\(provider.name) limits reset"
-                result.informativeText = "Your reset was used. Quota Bar is refreshing your quota."
+                title = "\(provider.name) limits reset"
+                detail = "Your reset was used. Quota Bar is refreshing your quota."
             case .declined(let message):
-                result.alertStyle = .warning
-                result.messageText = "\(provider.name) reset not used"
-                result.informativeText = message
+                title = "\(provider.name) reset not used"
+                detail = message
+            case .unknown(let message):
+                title = "Couldn’t confirm the \(provider.name) reset"
+                detail = message
             }
+            if case .unknown = outcome {} else { unconfirmedRequests[id] = nil }
             refresh()
-            NSApp.activate(ignoringOtherApps: true)
-            result.runModal()
+            showAlert(title, detail, style: outcome == .reset ? .informational : .warning)
         }
+    }
+
+    /// Runs from the run loop rather than the current task: a modal alert inside a main-actor
+    /// task would hold back every other one, including the refresh, until it's dismissed.
+    private func showAlert(_ title: String, _ detail: String, style: NSAlert.Style) {
+        RunLoop.main.perform(inModes: [.common]) {
+            MainActor.assumeIsolated {
+                let alert = NSAlert()
+                alert.alertStyle = style
+                alert.messageText = title
+                alert.informativeText = detail
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+    }
+
+    func setClaudeResets(_ enabled: Bool) {
+        claudeResets = enabled
+        UserDefaults.standard.set(enabled, forKey: "claudeResets")
+        if enabled { refresh() } else { reports[.claude]?.resets = nil }
     }
 
     func setAutoWake(_ enabled: Bool) {
         autoWake = enabled
         UserDefaults.standard.set(enabled, forKey: "autoWake")
-        if enabled { refresh() }
+        guard enabled else { return }
+        for provider in Provider.allCases where !waking.contains(provider) {
+            UserDefaults.standard.removeObject(forKey: Self.wakeKey(provider))
+            wakeMessages[provider] = nil
+        }
+        refresh()
     }
 
     var opensAtLogin: Bool {
@@ -317,6 +355,8 @@ final class QuotaModel: ObservableObject {
     }
 
     init() {
+        // Replaced by nextWake in 1.3.0.
+        Provider.allCases.forEach { UserDefaults.standard.removeObject(forKey: "lastWakeAttempt.\($0.rawValue)") }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -324,51 +364,76 @@ final class QuotaModel: ObservableObject {
     }
 
     func refresh() {
-        guard !refreshing else { return }
+        // The running refresh may predate whatever prompted this one, so read again afterwards.
+        guard !refreshing else {
+            refreshAgain = true
+            return
+        }
         refreshing = true
         Task {
-            await withTaskGroup(of: (Provider, Report).self) { group in
+            await withTaskGroup(of: Void.self) { group in
                 for provider in Provider.allCases {
-                    group.addTask { (provider, await QuotaReader.fetch(provider)) }
-                }
-                for await (provider, result) in group {
-                    var report = result
-                    if let previous = reports[provider], result.problem != nil {
-                        report.lanes = previous.lanes
-                        report.sessionLane = previous.sessionLane
-                        report.resets = report.resets ?? previous.resets
-                        report.updatedAt = previous.updatedAt
-                    }
-                    reports[provider] = report
-                    if autoWake, result.idleSession,
-                       let checked = result.updatedAt, Date().timeIntervalSince(checked) < 30 {
-                        await wakeIfDue(provider)
+                    group.addTask {
+                        let reading = await self.read(provider)
+                        // Warm-ups run on their own so they don't hold back the other readings.
+                        if reading?.idleSession == true { Task { await self.wakeIfDue(provider) } }
                     }
                 }
             }
             refreshing = false
+            if refreshAgain {
+                refreshAgain = false
+                refresh()
+            }
         }
     }
-    private func wakeIfDue(_ provider: Provider) async {
-        let key = "lastWakeAttempt.\(provider.rawValue)"
-        let now = Date()
-        if let last = UserDefaults.standard.object(forKey: key) as? Date,
-           now.timeIntervalSince(last) < 5 * 3_600 { return }
 
-        UserDefaults.standard.set(now, forKey: key)
+    /// Fetches and stores one reading, unless a fetch that started later has already been stored.
+    @discardableResult
+    private func read(_ provider: Provider) async -> Report? {
+        let started = ContinuousClock.now
+        let reading = await QuotaReader.fetch(provider, claudeResets: claudeResets)
+        if let latest = latestRead[provider], latest > started { return nil }
+        latestRead[provider] = started
+        var report = reading.keepingLastKnown(from: reports[provider])
+        if provider == .claude, !claudeResets { report.resets = nil }
+        reports[provider] = report
+        // A running window makes an earlier warm-up failure irrelevant.
+        if reading.activeSession, !waking.contains(provider) { wakeMessages[provider] = nil }
+        return reading
+    }
+
+    private static func wakeKey(_ provider: Provider) -> String { "nextWake.\(provider.rawValue)" }
+
+    private func delayNextWake(_ provider: Provider, by seconds: TimeInterval) {
+        UserDefaults.standard.set(Date().addingTimeInterval(seconds), forKey: Self.wakeKey(provider))
+    }
+
+    private func wakeIfDue(_ provider: Provider) async {
+        guard autoWake, !waking.contains(provider) else { return }
+        if let next = UserDefaults.standard.object(forKey: Self.wakeKey(provider)) as? Date,
+           next > Date() { return }
+
+        waking.insert(provider)
+        defer { waking.remove(provider) }
+        // Saved before sending, so quitting midway can't cause a second prompt.
+        delayNextWake(provider, by: 5 * 3_600)
         wakeMessages[provider] = "Starting five-hour window…"
-        if let problem = await QuotaWake.send(provider) {
-            wakeMessages[provider] = problem
+        let outcome = await QuotaWake.send(provider)
+        let reading = await read(provider)
+
+        if reading?.activeSession == true {
+            wakeMessages[provider] = "Five-hour window started."
             return
         }
-
-        let refreshed = await QuotaReader.fetch(provider)
-        if refreshed.problem == nil { reports[provider] = refreshed }
-        wakeMessages[provider] = refreshed.problem == nil && refreshed.activeSession
-            ? "Five-hour window started."
-            : "Warm-up sent. Waiting for a confirmed reset time."
+        switch outcome {
+        case .sent:
+            wakeMessages[provider] = "Warm-up sent. Waiting for a confirmed reset time."
+        case .failed(let problem):
+            wakeMessages[provider] = problem
+            delayNextWake(provider, by: 15 * 60)
+        }
     }
-
 }
 
 private struct QuotaPanel: View {
@@ -432,6 +497,12 @@ private struct QuotaPanel: View {
                     set: { model.setAutoWake($0) }
                 ))
                 .help("Sends one tiny prompt when a provider reports an idle five-hour window. Uses plan quota.")
+
+                Toggle("Claude Limit Resets", isOn: Binding(
+                    get: { model.claudeResets },
+                    set: { model.setClaudeResets($0) }
+                ))
+                .help("Checks for free Claude resets with your Claude Code sign-in.")
 
                 HStack {
                     Toggle("Open at Login", isOn: Binding(
@@ -513,6 +584,11 @@ private struct QuotaPanel: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if resets.stale {
+                    Text(provider == .claude ? "Open Claude Code to check it again" : "Couldn’t check it just now")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
             if model.redeeming.contains(provider) {
@@ -521,7 +597,7 @@ private struct QuotaPanel: View {
                 Button("Use…") { model.confirmAndRedeem(provider) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!resets.usableNow)
+                    .disabled(!resets.usableNow || resets.stale)
                     .help(resets.usableNow
                           ? "Use \(resets.title ?? "a reset") after confirming"
                           : "This reset can’t be used right now")

@@ -35,11 +35,35 @@ struct ResetCredits: Sendable, Equatable {
     /// The grant (Claude) or credit (Codex) to redeem next.
     var redeemID: String?
     var usableNow = true
+    /// The latest read failed, so this is the last known value.
+    var stale = false
 }
 
-enum ResetOutcome: Sendable {
+enum ResetOutcome: Sendable, Equatable {
     case reset
+    /// The provider answered, or was never reached: no reset was spent by this request.
     case declined(String)
+    /// The request may have been processed, but no clear answer came back.
+    case unknown(String)
+
+    /// Classifies a request that ended without a response.
+    static func failed(_ error: Error, service: String) -> ResetOutcome {
+        let neverSent: Set<URLError.Code> = [
+            .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed
+        ]
+        if let code = (error as? URLError)?.code, neverSent.contains(code) {
+            return .declined("Couldn’t reach \(service). Nothing was used.")
+        }
+        return .unknown("\(service) didn’t answer, so the reset may have been used. Check your quota before trying again.")
+    }
+
+    /// Classifies an HTTP response that carries no usable result.
+    static func unexpected(status: Int, service: String) -> ResetOutcome {
+        if (400..<500).contains(status), status != 408 {
+            return .declined("\(service) didn’t accept the request (\(status)).")
+        }
+        return .unknown("\(service) gave an unclear answer (\(status)), so the reset may have been used. Check your quota before trying again.")
+    }
 }
 
 func parseISODate(_ string: String?) -> Date? {
@@ -61,14 +85,28 @@ struct Window: Decodable, Sendable {
     let windowMinutes: Int?
     let resetsAt: String?
     let resetDescription: String?
+    /// Resolved once, when the reading is decoded: the text only makes sense relative to that moment.
+    let reset: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case usedPercent, windowMinutes, resetsAt, resetDescription
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        usedPercent = try container.decode(Double.self, forKey: .usedPercent)
+        windowMinutes = try container.decodeIfPresent(Int.self, forKey: .windowMinutes)
+        resetsAt = try container.decodeIfPresent(String.self, forKey: .resetsAt)
+        resetDescription = try container.decodeIfPresent(String.self, forKey: .resetDescription)
+        reset = parseISODate(resetsAt) ?? parseResetDescription(resetDescription)
+    }
 
     var remaining: Int { Int((100 - min(max(usedPercent, 0), 100)).rounded()) }
-
-    var reset: Date? { parseISODate(resetsAt) ?? parseResetDescription(resetDescription) }
 }
 
 /// Parses CLI-scraped text like "Resets Dec 17 at 5am (Europe/Paris) · day 2 of 7"
-/// or "Resets 11:20pm (Europe/Paris) · 3h of 5h" into the next matching date.
+/// or "Resets 11:20pm (Europe/Paris) · 3h of 5h" into a date.
+/// A day and month resolve to the closest year, so a reset that just passed stays in the past.
 func parseResetDescription(_ text: String?, now: Date = Date()) -> Date? {
     guard let text else { return nil }
     let pattern = #"Resets\s+(?:([A-Z][a-z]{2})\s+(\d{1,2})\s+at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?"#
@@ -88,15 +126,17 @@ func parseResetDescription(_ text: String?, now: Date = Date()) -> Date? {
     calendar.timeZone = group(6).flatMap(TimeZone.init(identifier:)) ?? .current
 
     var components = DateComponents(hour: hour, minute: minute, second: 0)
+    // Without a day, take the next occurrence (allow a minute of slack for a reset that is due).
+    var searchStart = now.addingTimeInterval(-60)
     if let monthText = group(1), let dayText = group(2), let day = Int(dayText) {
         let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
         guard let month = months.firstIndex(of: monthText.lowercased()) else { return nil }
         components.month = month + 1
         components.day = day
+        searchStart = now.addingTimeInterval(-182 * 86_400)
     }
-    // Next occurrence at or after now (allow a minute of slack for a reset that is due).
     return calendar.nextDate(
-        after: now.addingTimeInterval(-60),
+        after: searchStart,
         matching: components,
         matchingPolicy: .nextTime
     )
@@ -124,10 +164,29 @@ struct Report: Sendable {
     var problem: String?
     var fix: FixAction?
     var resets: ResetCredits?
+    /// Resets couldn't be read, which is different from having none.
+    var resetsUnavailable = false
     var updatedAt: Date?
     var idleSession = false
     var activeSession = false
     var remaining: Int? { lanes.map(\.window.remaining).min() }
+
+    /// Fills in whatever this reading couldn't fetch with the last known values.
+    func keepingLastKnown(from previous: Report?, now: Date = Date()) -> Report {
+        guard let previous else { return self }
+        var report = self
+        if problem != nil {
+            report.lanes = previous.lanes
+            report.sessionLane = previous.sessionLane
+            report.updatedAt = previous.updatedAt
+        }
+        if resets == nil, resetsUnavailable, var known = previous.resets,
+           known.expiresAt.map({ $0 > now }) ?? true {
+            known.stale = true
+            report.resets = known
+        }
+        return report
+    }
 
     func lanes(for period: QuotaPeriod) -> [Lane] {
         switch period {
@@ -193,11 +252,15 @@ private struct Payload: Decodable {
 
 enum QuotaReader {
     private static func isAuthError(_ message: String?) -> Bool {
-        guard let message, !message.isEmpty else { return true }
-        let lower = message.lowercased()
+        guard let lower = message?.lowercased(), !lower.contains("rate limited") else { return false }
+        // Phrases from CodexBar's sign-in errors. Single words like "session" or "token"
+        // also appear in timeouts and parsing errors.
         let markers = [
-            "cookie", "session", "oauth", "credential", "auth",
-            "login", "logged in", "sign in", "signed in", "unauthorized", "token", "401"
+            "not logged in", "not signed in", "signed out", "log in again", "sign in",
+            "claude login", "claude auth login", "codex login", "authentication error",
+            "to authenticate", "authenticate this account", "re-authenticate", "unauthorized",
+            "token expired", "credentials expired", "credentials missing", "credentials not found",
+            "auth not found"
         ]
         return markers.contains { lower.contains($0) }
     }
@@ -209,10 +272,14 @@ enum QuotaReader {
         let payload = payloads?.first(where: { $0.provider == provider.rawValue })
         guard let payload, let usage = payload.usage else {
             let message = payload?.error?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isAuthError(message) {
-                return Report(problem: "\(provider.name) CLI isn’t signed in.", fix: provider.signInFix)
+            guard let message, !message.isEmpty else {
+                return Report(problem: "Couldn’t fetch quota. Check sign-in and connection.", resetsUnavailable: true)
             }
-            return Report(problem: message ?? "Couldn’t fetch quota. Check sign-in and connection.")
+            if isAuthError(message) {
+                return Report(problem: "\(provider.name) CLI isn’t signed in.\n\(message)",
+                              fix: provider.signInFix, resetsUnavailable: true)
+            }
+            return Report(problem: message, resetsUnavailable: true)
         }
         let lanes: [Lane]
         if provider == .antigravity {
@@ -268,13 +335,24 @@ enum QuotaReader {
         )
     }
 
-    static func fetch(_ provider: Provider) async -> Report {
+    static func fetch(_ provider: Provider, claudeResets: Bool) async -> Report {
         guard provider == .claude else { return await fetchUsage(provider) }
+        guard claudeResets else {
+            var report = await fetchUsage(provider)
+            report.resetsUnavailable = false
+            return report
+        }
         // CodexBar's Claude CLI source doesn't include banked resets, so read them separately.
         async let usage = fetchUsage(provider)
         async let resets = ClaudeResets.fetch()
         var report = await usage
-        if report.resets == nil { report.resets = await resets }
+        switch await resets {
+        case .available(let credits):
+            report.resets = credits
+            report.resetsUnavailable = false
+        case .none: report.resetsUnavailable = false
+        case .unavailable: report.resetsUnavailable = report.resets == nil
+        }
         return report
     }
 
@@ -288,7 +366,8 @@ enum QuotaReader {
             guard let executable = candidates.first(where: fileManager.isExecutableFile(atPath:)) else {
                 return Report(
                     problem: "CodexBar helper isn’t installed.",
-                    fix: FixAction(title: "Install", command: "brew install --cask codexbar")
+                    fix: FixAction(title: "Install", command: "brew install --cask codexbar"),
+                    resetsUnavailable: true
                 )
             }
             let process = Process()
@@ -307,15 +386,23 @@ enum QuotaReader {
                 let timeout = DispatchWorkItem {
                     if process.isRunning { process.terminate() }
                 }
+                // A helper that ignores the first signal would otherwise block refreshes for good.
+                let killTimeout = DispatchWorkItem {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 100, execute: timeout)
-                defer { timeout.cancel() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 105, execute: killTimeout)
+                defer {
+                    timeout.cancel()
+                    killTimeout.cancel()
+                }
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 var report = try decode(data, provider: provider)
                 if process.terminationStatus != 0 { report.idleSession = false }
                 return report
             } catch {
-                return Report(problem: "Couldn’t run the quota helper.")
+                return Report(problem: "Couldn’t run the quota helper.", resetsUnavailable: true)
             }
         }.value
     }
