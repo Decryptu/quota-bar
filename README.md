@@ -21,7 +21,7 @@ Quota Bar reads usage from your existing sign-ins through the CodexBar CLI. Clau
 
 When Claude or Codex gives you a free limit reset, Quota Bar shows how many you have and when the next one expires. Click **Use…** to spend one: a confirmation dialog shows your current usage first, and Cancel is the default button. Quota Bar sends one request per confirmation, through your existing Claude Code or Codex CLI sign-in, and never uses a reset on its own. Antigravity doesn't offer resets.
 
-CodexBar doesn't report Claude resets, so Quota Bar checks for them itself. On every refresh (every five minutes), it reads Claude Code's OAuth token from your Keychain and sends it to `api.anthropic.com`, identifying itself as Claude Code because resets are only reported to it. The token isn't stored, refreshed, or sent anywhere else. Turn off **Claude Limit Resets** in the menu to stop this check.
+CodexBar doesn't report Claude resets, so Quota Bar checks for them itself. Once an hour, and when you click Refresh, sign in, or use a reset, it reads Claude Code's OAuth token from your Keychain and sends it to `api.anthropic.com`, identifying itself as Claude Code because resets are only reported to it. The token isn't stored, refreshed, or sent anywhere else.
 
 ## Quota Warm-up
 

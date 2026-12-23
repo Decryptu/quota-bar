@@ -187,12 +187,13 @@ final class QuotaModel: ObservableObject {
     @Published private(set) var loginItemError: String?
     @Published private(set) var autoWake = UserDefaults.standard.bool(forKey: "autoWake")
     @Published private(set) var wakeMessages: [Provider: String] = [:]
-    @Published private(set) var claudeResets = UserDefaults.standard.object(forKey: "claudeResets") as? Bool ?? true
     private var timer: Timer?
     private var refreshOnNextOpen = false
     private var refreshAgain = false
     private var latestRead: [Provider: ContinuousClock.Instant] = [:]
     private var waking: Set<Provider> = []
+    private var resetsRequested = ContinuousClock.now
+    private var resetsChecked: ContinuousClock.Instant?
     /// Request IDs of redemptions that ended without a clear answer, by grant or credit.
     /// Trying again sends the same ID, so the provider can recognize it as the same request.
     private var unconfirmedRequests: [String: String] = [:]
@@ -200,7 +201,7 @@ final class QuotaModel: ObservableObject {
     func refreshIfNeededOnOpen() {
         guard refreshOnNextOpen else { return }
         refreshOnNextOpen = false
-        refresh()
+        refresh(checkingResets: true)
     }
 
     func copyFix(_ fix: FixAction) {
@@ -292,7 +293,7 @@ final class QuotaModel: ObservableObject {
                 detail = message
             }
             if case .unknown = outcome {} else { unconfirmedRequests[id] = nil }
-            refresh()
+            refresh(checkingResets: true)
             showAlert(title, detail, style: outcome == .reset ? .informational : .warning)
         }
     }
@@ -310,12 +311,6 @@ final class QuotaModel: ObservableObject {
                 alert.runModal()
             }
         }
-    }
-
-    func setClaudeResets(_ enabled: Bool) {
-        claudeResets = enabled
-        UserDefaults.standard.set(enabled, forKey: "claudeResets")
-        if enabled { refresh() } else { reports[.claude]?.resets = nil }
     }
 
     func setAutoWake(_ enabled: Bool) {
@@ -357,13 +352,16 @@ final class QuotaModel: ObservableObject {
     init() {
         // Replaced by nextWake in 1.3.0.
         Provider.allCases.forEach { UserDefaults.standard.removeObject(forKey: "lastWakeAttempt.\($0.rawValue)") }
+        UserDefaults.standard.removeObject(forKey: "claudeResets")
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
     }
 
-    func refresh() {
+    /// Claude resets change rarely, so they're only checked hourly unless `checkingResets` asks for it.
+    func refresh(checkingResets: Bool = false) {
+        if checkingResets { resetsRequested = .now }
         // The running refresh may predate whatever prompted this one, so read again afterwards.
         guard !refreshing else {
             refreshAgain = true
@@ -392,12 +390,13 @@ final class QuotaModel: ObservableObject {
     @discardableResult
     private func read(_ provider: Provider) async -> Report? {
         let started = ContinuousClock.now
-        let reading = await QuotaReader.fetch(provider, claudeResets: claudeResets)
+        let checkResets = provider == .claude
+            && (resetsChecked.map { $0 < resetsRequested || started - $0 >= .seconds(3_600) } ?? true)
+        let reading = await QuotaReader.fetch(provider, claudeResets: checkResets)
         if let latest = latestRead[provider], latest > started { return nil }
         latestRead[provider] = started
-        var report = reading.keepingLastKnown(from: reports[provider])
-        if provider == .claude, !claudeResets { report.resets = nil }
-        reports[provider] = report
+        if checkResets { resetsChecked = started }
+        reports[provider] = reading.keepingLastKnown(from: reports[provider])
         // A running window makes an earlier warm-up failure irrelevant.
         if reading.activeSession, !waking.contains(provider) { wakeMessages[provider] = nil }
         return reading
@@ -466,7 +465,7 @@ private struct QuotaPanel: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { model.refresh() } label: {
+                Button { model.refresh(checkingResets: true) } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                         .labelStyle(.iconOnly)
                 }
@@ -497,12 +496,6 @@ private struct QuotaPanel: View {
                     set: { model.setAutoWake($0) }
                 ))
                 .help("Sends one tiny prompt when a provider reports an idle five-hour window. Uses plan quota.")
-
-                Toggle("Claude Limit Resets", isOn: Binding(
-                    get: { model.claudeResets },
-                    set: { model.setClaudeResets($0) }
-                ))
-                .help("Checks for free Claude resets with your Claude Code sign-in.")
 
                 HStack {
                     Toggle("Open at Login", isOn: Binding(

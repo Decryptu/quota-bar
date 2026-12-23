@@ -166,6 +166,8 @@ struct Report: Sendable {
     var resets: ResetCredits?
     /// Resets couldn't be read, which is different from having none.
     var resetsUnavailable = false
+    /// Resets weren't checked this time, so the last known ones still hold.
+    var resetsSkipped = false
     var updatedAt: Date?
     var idleSession = false
     var activeSession = false
@@ -180,9 +182,9 @@ struct Report: Sendable {
             report.sessionLane = previous.sessionLane
             report.updatedAt = previous.updatedAt
         }
-        if resets == nil, resetsUnavailable, var known = previous.resets,
+        if resets == nil, resetsUnavailable || resetsSkipped, var known = previous.resets,
            known.expiresAt.map({ $0 > now }) ?? true {
-            known.stale = true
+            if resetsUnavailable { known.stale = true }
             report.resets = known
         }
         return report
@@ -340,6 +342,7 @@ enum QuotaReader {
         guard claudeResets else {
             var report = await fetchUsage(provider)
             report.resetsUnavailable = false
+            report.resetsSkipped = report.resets == nil
             return report
         }
         // CodexBar's Claude CLI source doesn't include banked resets, so read them separately.

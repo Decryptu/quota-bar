@@ -77,6 +77,16 @@ final class QuotaTests: XCTestCase {
             .keepingLastKnown(from: previous, now: now.addingTimeInterval(120)).resets, "Expired")
     }
 
+    func testSkippedResetCheckKeepsTheLastKnownOnes() {
+        let now = date("2026-12-23T12:00:00Z")
+        let previous = Report(resets: credits(expiresAt: now.addingTimeInterval(60)))
+        let skipped = Report(resetsSkipped: true)
+        XCTAssertEqual(skipped.keepingLastKnown(from: previous, now: now).resets, previous.resets)
+        XCTAssertNil(skipped.keepingLastKnown(from: previous, now: now.addingTimeInterval(120)).resets, "Expired")
+        let unavailable = Report(resetsUnavailable: true).keepingLastKnown(from: previous, now: now)
+        XCTAssertEqual(skipped.keepingLastKnown(from: unavailable, now: now).resets?.stale, true, "Still unconfirmed")
+    }
+
     func testAmbiguousRedemptionsAreUnknown() {
         func isUnknown(_ outcome: ResetOutcome) -> Bool {
             if case .unknown = outcome { true } else { false }
