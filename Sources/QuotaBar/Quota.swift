@@ -106,24 +106,25 @@ struct Window: Decodable, Sendable {
 
 /// Parses CLI-scraped text like "Resets Dec 17 at 5am (Europe/Paris) · day 2 of 7"
 /// or "Resets 11:20pm (Europe/Paris) · 3h of 5h" into a date.
-/// A day and month resolve to the closest year, so a reset that just passed stays in the past.
+/// Claude adds the year when the reset falls in another one ("Resets Jan 7, 2027 at 5am").
+/// Without it, a day and month resolve to the closest year, so a reset that just passed stays in the past.
 func parseResetDescription(_ text: String?, now: Date = Date()) -> Date? {
     guard let text else { return nil }
-    let pattern = #"Resets\s+(?:([A-Z][a-z]{2})\s+(\d{1,2})\s+at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?"#
+    let pattern = #"Resets\s+(?:([A-Z][a-z]{2})\s+(\d{1,2})(?:,?\s+(\d{4}))?\s+at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?"#
     guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text))
     else { return nil }
     func group(_ i: Int) -> String? {
         Range(match.range(at: i), in: text).map { String(text[$0]) }
     }
-    guard let hourText = group(3), var hour = Int(hourText), (1...12).contains(hour),
-          let meridiem = group(5)?.lowercased()
+    guard let hourText = group(4), var hour = Int(hourText), (1...12).contains(hour),
+          let meridiem = group(6)?.lowercased()
     else { return nil }
     hour = hour % 12 + (meridiem == "pm" ? 12 : 0)
-    let minute = group(4).flatMap(Int.init) ?? 0
+    let minute = group(5).flatMap(Int.init) ?? 0
 
     var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = group(6).flatMap(TimeZone.init(identifier:)) ?? .current
+    calendar.timeZone = group(7).flatMap(TimeZone.init(identifier:)) ?? .current
 
     var components = DateComponents(hour: hour, minute: minute, second: 0)
     // Without a day, take the next occurrence (allow a minute of slack for a reset that is due).
@@ -133,6 +134,10 @@ func parseResetDescription(_ text: String?, now: Date = Date()) -> Date? {
         guard let month = months.firstIndex(of: monthText.lowercased()) else { return nil }
         components.month = month + 1
         components.day = day
+        if let year = group(3).flatMap(Int.init) {
+            components.year = year
+            return calendar.date(from: components)
+        }
         searchStart = now.addingTimeInterval(-182 * 86_400)
     }
     return calendar.nextDate(

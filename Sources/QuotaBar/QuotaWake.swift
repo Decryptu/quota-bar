@@ -39,6 +39,9 @@ enum QuotaWake {
 
         var environment = [
             "HOME": home.path,
+            // Claude Code looks up its Keychain sign-in by user name.
+            "USER": NSUserName(),
+            "LOGNAME": NSUserName(),
             "PATH": ([directory.path] + binPaths).joined(separator: ":"),
             "BROWSER": directory.appendingPathComponent("open").path,
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
@@ -71,16 +74,27 @@ enum QuotaWake {
                                       attributes: [.posixPermissions: 0o700])
             environment["GEMINI_CLI_HOME"] = isolated.path
             let models = try run(executable, ["models"], directory, environment)
-            let model = "gemini-3.8-flash-low"
-            guard models.success, String(decoding: models.output, as: UTF8.self)
-                .split(whereSeparator: \.isNewline).contains(where: { $0.hasPrefix(model + "\t") })
-            else { return .failed("Gemini Flash unavailable for warm-up. Check agy sign-in.") }
+            guard models.success, let model = geminiModel(in: String(decoding: models.output, as: UTF8.self))
+            else { return .failed("No Gemini model available for warm-up. Check agy sign-in.") }
             let settings = #"{"useG1Credits":false,"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","read_url(*)","execute_url(*)","command(*)","mcp(*)"]}}"#
             arguments = ["--sandbox", "--disable-slash-commands", "--settings", settings,
                          "--model", model, "--print-timeout", "30s", "-p", prompt]
         }
         let result = try run(executable, arguments, directory, environment)
         return result.success ? .sent : .failed("Warm-up couldn’t be confirmed.")
+    }
+
+    /// Picks a low-effort Gemini model from `agy models`, whose lines read "id<TAB>name".
+    /// The lineup changes often, so this prefers the light families but accepts any Gemini model.
+    static func geminiModel(in list: String) -> String? {
+        let models = list.split(whereSeparator: \.isNewline)
+            .filter { $0.contains("\t") }
+            .compactMap { $0.split(separator: "\t").first.map(String.init) }
+            .filter { $0.hasPrefix("gemini-") && $0.hasSuffix("-low") }
+        for family in ["-hydrogen-", "-flash-"] {
+            if let model = models.first(where: { $0.contains(family) }) { return model }
+        }
+        return models.first
     }
 
     private static func run(_ executable: String, _ arguments: [String], _ directory: URL,

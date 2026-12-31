@@ -196,8 +196,16 @@ enum ClaudeResets {
         process.standardOutput = output
         do { try process.run() } catch { return nil }
         let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        // A command that ignores the first signal would otherwise block refreshes for good.
+        let killTimeout = DispatchWorkItem {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
-        defer { timeout.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 17, execute: killTimeout)
+        defer {
+            timeout.cancel()
+            killTimeout.cancel()
+        }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return process.terminationStatus == 0 ? data : nil

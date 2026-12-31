@@ -17,6 +17,27 @@ final class QuotaTests: XCTestCase {
                        date("2027-01-02T04:00:00Z"))
     }
 
+    func testResetDescriptionWithAYear() throws {
+        let text = "Resets Jan 7, 2027 at 5am (Europe/Paris) · day 1 of 7"
+        let reset = date("2027-01-07T04:00:00Z")
+        XCTAssertEqual(parseResetDescription(text, now: date("2026-12-31T08:00:00Z")), reset)
+        XCTAssertEqual(parseResetDescription(text, now: date("2027-01-07T04:02:00Z")), reset)
+        XCTAssertEqual(parseResetDescription("Resets Jan 7, 2027 at 5:30pm (Europe/Paris)"), date("2027-01-07T16:30:00Z"))
+
+        let json = #"[{"provider":"claude","source":"claude","usage":{"secondary":{"usedPercent":0,"windowMinutes":10080,"resetDescription":"\#(text)"}}}]"#
+        let report = try QuotaReader.decode(Data(json.utf8), provider: .claude)
+        XCTAssertEqual(report.lanes.first?.window.reset, reset)
+    }
+
+    func testWarmUpPicksALightGeminiModel() {
+        let list = "Fetching available models...\ngemini-4-neon-low\tNeon\ngemini-4-hydrogen-high\tHydrogen\ngemini-4-hydrogen-low\tHydrogen\nclaude-opus-5-5-low\tOpus"
+        XCTAssertEqual(QuotaWake.geminiModel(in: list), "gemini-4-hydrogen-low")
+        XCTAssertEqual(QuotaWake.geminiModel(in: "gemini-3.8-flash-low\tFlash"), "gemini-3.8-flash-low")
+        XCTAssertEqual(QuotaWake.geminiModel(in: "gemini-5-new-low\tNew"), "gemini-5-new-low")
+        XCTAssertNil(QuotaWake.geminiModel(in: "claude-opus-5-5-low\tOpus"))
+        XCTAssertNil(QuotaWake.geminiModel(in: "Sign in required"))
+    }
+
     func testTimeOnlyResetUsesTheNextOccurrence() {
         XCTAssertEqual(parseResetDescription("Resets 11:20pm (Europe/Paris) · 3h of 5h", now: date("2026-12-17T20:00:00Z")),
                        date("2026-12-17T22:20:00Z"))
